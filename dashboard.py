@@ -48,7 +48,7 @@ RED = "#ff7878"
 HISTORY_SIZE = 120
 DEFAULT_WARN = 85
 LOCAL_GPU_DRIVERS = {"AMD": ("amdgpu", "radeon"), "Intel": ("i915", "xe")}
-DEFAULT_SERVICES = ["Dokploy=dokploy", "PostgreSQL=postgres,postgresql", "Redis=redis", "Gitea=gitea", "MinIO=minio", "Qdrant=qdrant"]
+DEFAULT_SERVICES = ["Dokploy=dokploy", "Traefik=traefik", "PostgreSQL=postgres,postgresql", "Redis=redis"]
 
 
 def cmd(*args, timeout=3):

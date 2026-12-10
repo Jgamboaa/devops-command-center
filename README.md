@@ -41,7 +41,7 @@ Cada sensor guarda sus ultimas 120 muestras en memoria. `MAX` muestra el pico de
 
 ### Servicios
 
-Por defecto se vigilan Dokploy, PostgreSQL, Redis, Gitea, MinIO y Qdrant. Para reemplazar la lista:
+Por defecto se vigilan Dokploy, Traefik, PostgreSQL y Redis. Para reemplazar la lista:
 
 ```bash
 .venv/bin/python dashboard.py \
