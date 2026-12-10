@@ -154,8 +154,10 @@ class DashboardTests(unittest.TestCase):
         app.accept_docker(([{'Names': 'gitea', 'State': 'running'}], None))
         app.accept_http('Gitea', HttpResult(503, 25))
         rendered = render_snapshot(app, 80, 24)
-        self.assertIn('HTTP Gitea', rendered)
-        self.assertIn('503 25 ms', rendered)
+        self.assertIn('CONTAINERS & SERVICES', rendered)
+        check = next(line for line in rendered.splitlines() if '503 25 ms' in line)
+        self.assertIn('HTTP', check)
+        self.assertIn('Gitea', check)
         self.assertIn('UP 1/1', rendered)
         self.assertIn('CHECK HTTP ENDPOINTS', rendered)
 
@@ -186,6 +188,7 @@ class DashboardTests(unittest.TestCase):
         with patch('dashboard.nvidia_present', return_value=False):
             app.accept_gpu((None, 'No device'))
         rendered = render_snapshot(app, 80, 24)
+        self.assertIn('TRAEFIK REQUESTS', rendered)
         self.assertNotIn('GPU ENGINE', rendered)
         self.assertNotIn('NVIDIA unavailable', rendered)
         self.assertNotIn('| GPU  ', rendered)
@@ -197,7 +200,8 @@ class DashboardTests(unittest.TestCase):
             app.accept_gpu((None, 'Driver not loaded'))
         app.cpu_temp = None
         rendered = render_snapshot(app, 80, 24)
-        self.assertIn('GPU ENGINE', rendered)
+        self.assertNotIn('GPU ENGINE', rendered)
+        self.assertIn('GPU TEMP N/A', rendered)
         self.assertIn('NVIDIA unavailable', rendered)
         self.assertIn('Driver not loaded', rendered)
         self.assertIn('TEMP N/A', rendered)
@@ -254,34 +258,39 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(web.status, 'HEALTHY')
         self.assertEqual((db.project, db.status, db.cpu), ('store', 'STOPPED', '-'))
 
-    def test_monitor_views_paginate_at_minimum_terminal_size(self):
-        app = Dashboard(parse_args(['--ascii']))
-        app.accept_docker(([{'ID': str(i), 'Names': f'container-{i:02d}', 'State': 'running'} for i in range(30)], None))
+    def test_panel_lists_scroll_independently_on_one_screen(self):
+        app = Dashboard(parse_args(['--ascii', '--service', 'SG=unit']))
+        app.accept_docker(([{'ID': str(i), 'Names': f'unit-{i:02d}', 'State': 'running'} for i in range(30)], None))
         app.accept_stats(([], None))
         now = 1_800_000_000
         with TemporaryDirectory() as directory:
             log = Path(directory) / 'access.log'
-            log.write_text(access_record(now - 3, 503, '/status?token=private') + '\n')
+            entries = [access_record(now - 9 + i, 503 if i == 5 else 200, f'/route-{i}?token=private') for i in range(6)]
+            log.write_text('\n'.join(entries) + '\n')
             app.accept_traffic(traefik_info(log, now))
 
-        overview = render_snapshot(app, 80, 24)
-        self.assertIn('1 req  1 5xx', overview)
-        self.assertIn('30 containers', overview)
-        app.handle_key(ord('2'))
-        traffic = render_snapshot(app, 80, 24)
-        self.assertIn('/status', traffic)
-        self.assertNotIn('private', traffic)
-        self.assertIn('503', traffic)
-        self.assertEqual(len(traffic.splitlines()), 24)
+        rendered = render_snapshot(app, 80, 24)
+        for expected in ('SYSTEM TELEMETRY', 'TRAEFIK REQUESTS', 'CONTAINERS & SERVICES',
+                         '6 req  1 5xx', '30 containers', 'UP 30/30', '503  GET /route-5',
+                         '1-3/31 rows', '1-3/6 shown', 'unit-00'):
+            self.assertIn(expected, rendered)
+        self.assertNotIn('private', rendered)
+        self.assertEqual(len(rendered.splitlines()), 24)
 
-        app.handle_key(ord('3'))
-        self.assertIn('1-14 / 30', render_snapshot(app, 80, 24))
         app.handle_key(ord('j'))
-        self.assertIn('15-28 / 30', render_snapshot(app, 80, 24))
-        app.handle_key(ord('j'))
-        self.assertIn('container-29', render_snapshot(app, 80, 24))
+        rendered = render_snapshot(app, 80, 24)
+        self.assertIn('2-4/31 rows', rendered)
+        self.assertIn('1-3/6 shown', rendered)
+        app.handle_key(ord('n'))
+        rendered = render_snapshot(app, 80, 24)
+        self.assertIn('2-4/31 rows', rendered)
+        self.assertIn('2-4/6 shown', rendered)
+        self.assertNotIn('/route-5', rendered)
         app.handle_key(ord('k'))
-        self.assertIn('15-28 / 30', render_snapshot(app, 80, 24))
+        app.handle_key(ord('p'))
+        rendered = render_snapshot(app, 80, 24)
+        self.assertIn('1-3/31 rows', rendered)
+        self.assertIn('/route-5', rendered)
 
 
 if __name__ == '__main__':

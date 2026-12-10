@@ -27,7 +27,7 @@ Salir con Ctrl+C. Para una consola Linux con fuentes limitadas:
 
 La interfaz de red se detecta por la ruta IPv4 predeterminada; para otra interfaz, usa `--interface`. `--disk /` controla el punto de montaje monitorizado. `--gpu 0` selecciona el indice NVIDIA. La grafica de red representa RX+TX, con escala automatica, y los valores separados aparecen debajo. La grafica GPU tiene escala fija 0-100%. Ambas conservan hasta 120 muestras.
 
-El panel NVIDIA solo aparece cuando se detecta una GPU NVIDIA. La temperatura del CPU se muestra en la telemetria del sistema con los sensores que Linux expone a `psutil`. En el panel NVIDIA se muestra la temperatura de la GPU seleccionada con `--gpu`. Las GPU AMD e Intel con un sensor de temperatura compatible se muestran en la telemetria del sistema. `N/A` indica una lectura no disponible.
+`SYSTEM TELEMETRY` muestra las temperaturas del CPU y de las GPU compatibles. La GPU NVIDIA seleccionada con `--gpu` tambien muestra utilizacion, VRAM y potencia segun el espacio disponible. La seccion NVIDIA aparece cuando se detecta una GPU de ese fabricante. Para CPU, AMD e Intel se usan los sensores que Linux expone a `psutil`. `N/A` indica una lectura no disponible.
 
 ### Alertas e historial de temperatura
 
@@ -66,19 +66,19 @@ Agrega `--http-check 'NOMBRE=URL'` por cada servicio HTTP que quieras comprobar.
 
 `/api/healthz` es el endpoint de salud de Gitea. [Documentacion de Gitea](https://docs.gitea.com/1.23/installation/install-on-kubernetes/#health-check-endpoint)
 
-`SERVICE STATUS` muestra las comprobaciones HTTP antes de las filas de Docker. Cada `GET` mide los milisegundos hasta recibir las cabeceras de respuesta. Los codigos `2xx` se muestran en verde, `3xx` en amarillo y otros codigos o errores en rojo. Se muestra el codigo original de las redirecciones. La conexion HTTPS valida el certificado y las operaciones del socket tienen un limite de 3 s. Los chequeos se ejecutan en segundo plano con `--external-interval`.
+`CONTAINERS & SERVICES` incluye las comprobaciones HTTP, el estado por servicio y las metricas de Docker. Cada `GET` mide los milisegundos hasta recibir las cabeceras de respuesta. Los codigos `2xx` se muestran en verde, `3xx` en amarillo y otros codigos o errores en rojo. Se muestra el codigo original de las redirecciones. La conexion HTTPS valida el certificado y las operaciones del socket tienen un limite de 3 s. Los chequeos se ejecutan en segundo plano con `--external-interval`.
 
 ### Trafico de Traefik y contenedores
 
-En el monitor o por SSH, pulsa `1` para el resumen, `2` para Traefik y `3` para contenedores. Usa `j` y `k` para cambiar de pagina, y `q` o Ctrl+C para salir. El resumen muestra las peticiones y respuestas `5xx` registradas en los ultimos 60 segundos, junto a la cantidad de contenedores y sus problemas.
+En el monitor o por SSH, toda la telemetria queda en una sola pantalla. Usa `j` y `k` para desplazar la tabla de contenedores y servicios, `n` y `p` para desplazar las peticiones de Traefik, y `q` o Ctrl+C para salir. Cada panel muestra sus totales y el intervalo de filas visibles cuando hay mas registros. En terminales de menos de 120 columnas, la grafica de red se condensa en el pie de la pantalla.
 
 La vista Traefik usa el registro JSON de **Requests** de Dokploy, en `/etc/dokploy/traefik/dynamic/access.log` por defecto. Si **Requests** esta desactivado, activalo desde Dokploy y recarga Traefik para aplicar la configuracion. El usuario del Command Center necesita acceso de lectura al archivo. La vista muestra hasta 200 peticiones recientes con hora local, dominio, metodo, ruta, codigo y duracion. Omite las cabeceras, las IP y los parametros de consulta. El resumen revisa hasta los ultimos 2 MiB del archivo y marca los conteos como minimos (`>=`) cuando ese limite corta la ventana de 60 segundos. [Dokploy 0.31.9](https://github.com/Dokploy/dokploy/blob/v0.31.9/apps/dokploy/server/api/routers/settings.ts#L1037-L1090)
 
 La vista de contenedores recorre el contexto Docker activo, con los `unhealthy` y otros fallos al principio. Usa las etiquetas de Compose o Swarm para agruparlos. Muestra el estado, CPU, RAM y totales acumulados RX/TX de cada contenedor. Los valores de uso aparecen cuando Docker los informa. [Metricas en Docker Docs](https://docs.docker.com/reference/cli/docker/container/stats/)
 
 ```bash
-.venv/bin/python dashboard.py --view traefik --traefik-log /ruta/access.log
-.venv/bin/python dashboard.py --view containers --once
+.venv/bin/python dashboard.py --traefik-log /ruta/access.log
+.venv/bin/python dashboard.py --once
 ```
 
 ## Diagnostico y pruebas

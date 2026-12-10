@@ -47,7 +47,6 @@ PURPLE = "#b59af5"
 RED = "#ff7878"
 HISTORY_SIZE = 120
 DEFAULT_WARN = 85
-VIEWS = ("overview", "traefik", "containers")
 LOCAL_GPU_DRIVERS = {"AMD": ("amdgpu", "radeon"), "Intel": ("i915", "xe")}
 DEFAULT_SERVICES = ["Dokploy=dokploy", "PostgreSQL=postgres,postgresql", "Redis=redis", "Gitea=gitea", "MinIO=minio", "Qdrant=qdrant"]
 
@@ -247,6 +246,15 @@ def text(value, color=MUTED):
     return Text(str(value), style=color, overflow="ellipsis")
 
 
+def line(value, color=MUTED):
+    return Text(str(value), style=color, overflow="ellipsis", no_wrap=True)
+
+
+def scroll_window(rows, offset, limit):
+    offset = min(offset, max(0, len(rows) - limit))
+    return rows[offset:offset + limit], offset
+
+
 def panel(title, content, ascii_mode=False):
     return Panel(content, title=Text(title, style=CYAN), title_align="left", box=box.ASCII if ascii_mode else box.ROUNDED,
                  border_style=BORDER, style=f"on {BG}", padding=(0, 1))
@@ -318,8 +326,7 @@ class Dashboard:
         self.metrics, self.metrics_error = None, None
         self.traffic = None
         self.traefik_log = getattr(args, "traefik_log", TRAEFIK_LOG)
-        self.view = getattr(args, "view", "overview")
-        self.page = 0
+        self.container_offset = self.traffic_offset = 0
         self.http_results = dict.fromkeys(getattr(args, "http_checks", ()))
         self.cpu = None
         psutil.cpu_percent(None)
@@ -377,23 +384,26 @@ class Dashboard:
         self.http_results[label] = result
 
     def handle_key(self, key):
-        if key in (ord("1"), ord("2"), ord("3")):
-            view = VIEWS[key - ord("1")]
-            if view != self.view:
-                self.view, self.page = view, 0
-        elif self.view != "overview":
-            if key == ord("j"):
-                self.page += 1
-            elif key == ord("k"):
-                self.page = max(0, self.page - 1)
+        if key == ord("j"):
+            self.container_offset += 1
+        elif key == ord("k"):
+            self.container_offset = max(0, self.container_offset - 1)
+        elif key == ord("n"):
+            self.traffic_offset += 1
+        elif key == ord("p"):
+            self.traffic_offset = max(0, self.traffic_offset - 1)
 
-    def meter(self, label, value, detail, color, width):
+    def meter(self, label, value, detail, color, width, alert=None):
+        if alert:
+            width = max(1, width - len(alert))
         value_text = "  N/A" if value is None else f"{value:5.1f}%"
         fill = 0 if value is None else round(max(0, min(100, value)) * width / 100)
         row = Text(f"{label:<5}", style=MUTED)
         row.append(("#" if self.args.ascii else "\u2588") * fill, style=color)
         row.append(("-" if self.args.ascii else "\u2591") * (width - fill), style="#34515c")
         row.append("  " + value_text, style=color)
+        if alert:
+            row.append("  " + alert, style=color)
         if not detail:
             return row
         description = text("     " + detail)
@@ -406,7 +416,7 @@ class Dashboard:
         unit = "C" if self.args.ascii else "°C"
         return f"{value:.1f} {unit}"
 
-    def temperature_trend(self, label, value, history, limit, stacked=False):
+    def temperature_trend(self, label, value, history, limit):
         hot = value is not None and value >= limit
         reading = f"{label} {self.temperature(value)}"
         if hot:
@@ -417,95 +427,100 @@ class Dashboard:
             return current
 
         peak = max(values)
-        maximum = text(f"MAX {self.temperature(peak)}")
-        if not stacked:
-            current.append(" | ")
-            current.append_text(maximum)
+        current.append_text(text(f" | MAX {self.temperature(peak)}"))
         floor = min(values) - 2
         graph = Graph(history, RED if hot else CYAN, 1, ceiling=max(peak, floor + 10), ascii_mode=self.args.ascii, floor=floor)
         trend = Table.grid(expand=True, padding=(0, 1))
         trend.add_column(no_wrap=True)
         trend.add_column(ratio=1)
-        trend.add_row(maximum if stacked else current, graph)
-        return Group(current, trend) if stacked else trend
+        trend.add_row(current, graph)
+        return trend
 
     def traffic_summary(self):
         if self.traffic is None or self.traffic.issue:
             return text("TRAEFIK waiting for log" if self.traffic is None else "TRAEFIK log unavailable", GOLD)
         prefix = ">=" if self.traffic.partial else ""
-        summary = text(f"TRAEFIK 60s  {prefix}{self.traffic.requests} req  ")
+        summary = text(f"Last 60s  {prefix}{self.traffic.requests} req  ")
         summary.append(f"{prefix}{self.traffic.errors} 5xx", style=RED if self.traffic.errors else MUTED)
         return summary
 
-    def header(self, containers):
+    def header(self):
         title = Text(f"{self.args.title} // DEVOPS COMMAND CENTER", style=f"bold {CYAN}")
         title.append("  LIVE", style=GREEN)
-        navigation = Text()
-        for index, view in enumerate(VIEWS, start=1):
-            if index > 1:
-                navigation.append("  ")
-            navigation.append(f"{index} {view.capitalize()}", style=f"bold {CYAN}" if view == self.view else MUTED)
         columns = Table.grid(expand=True)
         columns.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
         columns.add_column(no_wrap=True, justify="right")
-        columns.add_row(title, navigation)
-        content = columns
-        if self.view == "overview":
-            summary = self.traffic_summary()
-            summary.append("  |  ")
-            if self.rows is None:
-                summary.append("DOCKER unavailable", style=GOLD)
-            else:
-                problems = sum(item.priority == 0 for item in containers)
-                summary.append(f"DOCKER  {len(containers)} containers  ")
-                summary.append(f"{problems} problems", style=RED if problems else MUTED)
-            summary.no_wrap = True
-            content = Group(columns, summary)
-        return Panel(content, box=box.ASCII if self.args.ascii else box.ROUNDED,
+        columns.add_row(title, text("j/k Containers   n/p Traefik   q Quit"))
+        return Panel(columns, box=box.ASCII if self.args.ascii else box.ROUNDED,
                      border_style=BORDER, style=f"on {BG}", padding=(0, 1))
 
-    def page_rows(self, rows, limit):
-        self.page = min(self.page, max(0, (len(rows) - 1) // limit))
-        start = self.page * limit
-        end = min(start + limit, len(rows))
-        return rows[start:end], f"{start + 1}-{end} / {len(rows)}"
-
-    def container_view(self, containers, limit):
-        if self.rows is None:
-            return text(visible_text(self.docker_error or "Docker is unavailable"), GOLD)
-        if not containers:
-            return text("No containers in the active Docker context")
-
-        rows, position = self.page_rows(containers, limit)
+    def container_panel(self, containers, states, checks, height):
         problems = sum(item.priority == 0 for item in containers)
-        info = text(f"{position} containers  |  {problems} problems  |  RX/TX totals", RED if problems else MUTED)
-        if self.metrics is None:
-            info.append("  |  Stats unavailable" if self.metrics_error else "  |  Waiting for stats", style=GOLD)
-        table = Table(box=None, expand=True, pad_edge=False, padding=(0, 1), header_style=CYAN)
-        table.add_column("PROJECT", ratio=1, no_wrap=True, overflow="ellipsis")
-        table.add_column("CONTAINER", ratio=2, no_wrap=True, overflow="ellipsis")
-        table.add_column("STATUS", width=10, no_wrap=True)
-        for label, width in (("CPU", 7), ("RAM", 9), ("RX", 8), ("TX", 8)):
-            table.add_column(label, width=width, justify="right", no_wrap=True, overflow="ellipsis")
+        if self.rows is None:
+            info = line("Docker unavailable", GOLD)
+        else:
+            info = line(f"{len(containers)} containers  |  ")
+            info.append(f"{problems} {'problem' if problems == 1 else 'problems'}", style=RED if problems else MUTED)
+        if states:
+            up = sum(status.startswith("UP ") for _, status, _ in states)
+            info.append(f"  |  {up}/{len(states)} services up", style=GREEN if up == len(states) else GOLD)
+        if self.metrics_error and self.rows is not None:
+            info.append("  |  Stats unavailable", style=GOLD)
+
         colors = (RED, GOLD, GREEN, MUTED)
-        for item in rows:
-            table.add_row(text(item.project), text(item.name, "#d6eeee"), text(item.status, colors[item.priority]),
-                          text(item.cpu), text(item.memory), text(item.rx), text(item.tx))
+        docker_rows = [(text(item.project), text(item.name, "#d6eeee"), text(item.status, colors[item.priority]),
+                        text(item.cpu), text(item.memory), text(item.rx), text(item.tx)) for item in containers]
+        service_rows = [(text(group), text(name, color), text(status, color), "", "", "", "")
+                        for group, entries in (("HTTP", checks), ("Service", states)) for name, status, color in entries]
+        limit = height - 2
+        lead = problems or int(bool(docker_rows) and len(service_rows) >= limit)
+        entries = docker_rows[:lead] + service_rows + docker_rows[lead:]
+        if not entries:
+            message = self.docker_error if self.rows is None else "No containers in the active Docker context"
+            return Group(info, line(visible_text(message or "Docker unavailable"), GOLD))
+
+        rows, self.container_offset = scroll_window(entries, self.container_offset, limit)
+        if len(rows) < len(entries):
+            info.append(f"  |  {self.container_offset + 1}-{self.container_offset + len(rows)}/{len(entries)} rows")
+        table = Table(box=None, expand=True, pad_edge=False, padding=(0, 1), header_style=CYAN)
+        table.add_column("GROUP", ratio=1, no_wrap=True, overflow="ellipsis")
+        table.add_column("NAME", ratio=2, no_wrap=True, overflow="ellipsis")
+        status_width = max(10, min(15, max(row[2].cell_len for row in entries)))
+        table.add_column("STATUS", width=status_width, no_wrap=True, overflow="ellipsis")
+        for label, width in (("CPU", 7), ("RAM", 9), ("RX TOTAL", 8), ("TX TOTAL", 8)):
+            table.add_column(label, width=width, justify="right", no_wrap=True, overflow="ellipsis")
+        for row in rows:
+            table.add_row(*row)
         return Group(info, table)
 
-    def traefik_view(self, limit):
+    def traefik_panel(self, width, height):
         summary = self.traffic_summary()
         if self.traffic is None:
             return summary
         if self.traffic.issue:
-            return Group(text(self.traffic.issue, GOLD), text(visible_text(self.traefik_log)),
-                         text("Check Requests in Dokploy or select a readable JSON log with --traefik-log."))
+            return Group(line(self.traffic.issue, GOLD), text("Enable Requests in Dokploy or set --traefik-log."),
+                         text(visible_text(self.traefik_log)))
         if not self.traffic.recent:
             return Group(summary, text("No requests recorded yet"))
-        rows, position = self.page_rows(self.traffic.recent, limit)
-        summary.append(f"  |  {position} recent requests")
-        if self.traffic.partial:
-            summary.append("  |  Partial log", style=GOLD)
+
+        compact = width < 54
+        limit = (height - 2) // (2 if compact else 1)
+        rows, self.traffic_offset = scroll_window(self.traffic.recent, self.traffic_offset, limit)
+        position = f"{self.traffic_offset + 1}-{self.traffic_offset + len(rows)}/{len(self.traffic.recent)} shown"
+        if compact:
+            items = [summary, line(position)]
+            for request in rows:
+                stamp, elapsed, color = self.request_display(request)
+                title = line(f"{request.status or '-'}  {request.method} {request.path}", color)
+                details = Table.grid(expand=True, padding=(0, 1))
+                details.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+                details.add_column(justify="right", no_wrap=True)
+                details.add_row(text(f"{stamp} {request.host}"), text(f"{elapsed} ms" if elapsed != "-" else "-"))
+                items.extend((title, details))
+            return Group(*items)
+
+        summary.append(f"  |  {position}")
+        summary.no_wrap = True
         table = Table(box=None, expand=True, pad_edge=False, padding=(0, 1), header_style=CYAN)
         table.add_column("TIME", width=8, no_wrap=True)
         table.add_column("HOST", ratio=2, no_wrap=True, overflow="ellipsis")
@@ -514,11 +529,82 @@ class Dashboard:
         table.add_column("HTTP", width=4, justify="right", no_wrap=True)
         table.add_column("MS", width=9, justify="right", no_wrap=True)
         for request in rows:
-            color = RED if request.status >= 500 else GOLD if request.status >= 400 else GREEN if request.status >= 200 else MUTED
-            elapsed = f"{request.elapsed_ms:.1f}" if request.elapsed_ms is not None else "-"
-            table.add_row(text(datetime.fromtimestamp(request.started).strftime("%H:%M:%S")), text(request.host),
-                          text(request.method), text(request.path, "#d6eeee"), text(request.status or "-", color), text(elapsed))
+            stamp, elapsed, color = self.request_display(request)
+            table.add_row(text(stamp), text(request.host), text(request.method),
+                          text(request.path, "#d6eeee"), text(request.status or "-", color), text(elapsed))
         return Group(summary, table)
+
+    @staticmethod
+    def request_display(request):
+        stamp = datetime.fromtimestamp(request.started).strftime("%H:%M:%S")
+        elapsed = f"{request.elapsed_ms:.1f}" if request.elapsed_ms is not None else "-"
+        color = RED if request.status >= 500 else GOLD if request.status >= 400 else GREEN if request.status >= 200 else MUTED
+        return stamp, elapsed, color
+
+    def system_panel(self, width, height, compact):
+        bw = max(6, min(55, width - 18))
+        cpu_detail = f"{psutil.cpu_count(logical=True)} logical cores"
+        ram_detail = f"{gib(self.mem.total - self.mem.available)} / {gib(self.mem.total)}"
+        disk_detail = f"{gib(self.disk.used)} / {gib(self.disk.total)} | {self.args.disk}"
+        disk_color, disk_alert = GOLD, None
+        if self.disk.percent >= self.disk_warn:
+            disk_alert = f"DISK ALERT {self.disk_warn:g}%"
+            disk_color = RED
+        if not compact and disk_alert:
+            disk_detail = f"{disk_alert} | {disk_detail}"
+        meters = [self.meter("CPU", self.cpu, None if compact else cpu_detail, CYAN, bw),
+                  self.temperature_trend("TEMP", self.cpu_temp, self.temp_history["CPU"], self.cpu_warn),
+                  self.meter("RAM", self.mem.percent, None if compact else ram_detail, BLUE, bw),
+                  self.meter("SSD", self.disk.percent, None if compact else disk_detail, disk_color, bw,
+                             alert=disk_alert if compact else None)]
+        used_lines = 4 if compact else 7
+        local = []
+        for vendor in LOCAL_GPU_DRIVERS:
+            history = self.temp_history[vendor]
+            if any(value is not None for value in history):
+                local.append(self.temperature_trend(f"GPU TEMP {vendor}", self.local_gpu_temps.get(vendor),
+                                                   history, self.gpu_warn))
+        if self.gpu:
+            g = self.gpu
+            def fmt(key, unit):
+                return f"{g[key]:.0f}{unit}" if g[key] is not None else "N/A"
+            spare = height - used_lines - len(local) - 2
+            gpu = [self.meter("GPU", g["usage"], None, PURPLE, bw)]
+            if spare >= 1:
+                gpu.append(line(g["name"], "bold #d6eeee"))
+            gpu.append(self.temperature_trend("GPU TEMP", g["temp"], self.temp_history["NVIDIA"], self.gpu_warn))
+            if spare >= 2:
+                gpu.append(line(f"VRAM {fmt('used', ' MiB')} / {fmt('total', ' MiB')} | POWER {fmt('power', ' W')}"))
+            if spare >= 3:
+                trend = Table.grid(expand=True, padding=(0, 1))
+                trend.add_column(no_wrap=True)
+                trend.add_column(ratio=1)
+                trend.add_row(text("GPU utilization history"), Graph(self.gpu_history, PURPLE, 1, ceiling=100,
+                                                                       ascii_mode=self.args.ascii))
+                gpu.append(trend)
+            meters.extend(gpu)
+        elif self.has_nvidia:
+            meters.append(line(f"NVIDIA unavailable | {visible_text(self.gpu_error or 'No data')}", GOLD))
+            meters.append(self.temperature_trend("GPU TEMP", None, self.temp_history["NVIDIA"], self.gpu_warn))
+        return Group(*meters, *local)
+
+    def network_panel(self, height):
+        if not self.network:
+            return line(f"Interface unavailable: {self.interface or 'auto'}", GOLD)
+        total_history = [rx + tx for rx, tx in zip(self.rx_history, self.tx_history)]
+        readings = line(f"RX {rate(self.rx)}   TX {rate(self.tx)}", CYAN)
+        peak = f"Peak {rate(max(total_history, default=0))}"
+        if height > 1:
+            return Group(line(f"{self.interface} | RX + TX | auto scale"),
+                         Graph(total_history, CYAN, height - 3, ascii_mode=self.args.ascii), readings, line(peak))
+        if not total_history:
+            return readings
+        inline = Table.grid(expand=True, padding=(0, 1))
+        inline.add_column(no_wrap=True, overflow="ellipsis")
+        inline.add_column(ratio=1)
+        readings.append(f"   {peak}", style=MUTED)
+        inline.add_row(readings, Graph(total_history, CYAN, 1, ascii_mode=self.args.ascii))
+        return inline
 
     def render(self, width, height):
         layout = Layout()
@@ -527,83 +613,24 @@ class Dashboard:
         if width < 80 or height < 24:
             layout.update(card("DEVOPS // TERMINAL SIZE", text("Use at least 80 columns x 24 rows. Recommended: 120 x 35 or larger. Ctrl+C to exit.")))
             return layout
-        containers = container_list(self.rows, self.metrics)
-        if self.view != "overview":
-            layout.split_column(Layout(self.header(containers), size=3), Layout(name="detail"),
-                                Layout(card("KEYBOARD", text("j Next page   k Previous page   q Quit")), size=3))
-            limit = height - 10
-            if self.view == "traefik":
-                layout["detail"].update(card("TRAEFIK REQUESTS", self.traefik_view(limit)))
-            else:
-                layout["detail"].update(card("DOCKER CONTAINERS", self.container_view(containers, limit)))
-            return layout
         compact = height < 32
-        top_size = 10 if compact else max(13, (height - 7) * 45 // 100)
-        bottom_size = height - 8 - top_size
-        layout.split_column(Layout(self.header(containers), size=4), Layout(name="top", size=top_size), Layout(name="bottom", size=bottom_size), Layout(name="foot", size=4))
-        show_gpu = self.has_nvidia
-        layout["top"].split_row(Layout(name="system", ratio=3), Layout(name="gpu", ratio=2, visible=show_gpu))
-        layout["bottom"].split_row(Layout(name="services", ratio=2), Layout(name="network", ratio=3))
-        system_width = width * 3 // 5 if show_gpu else width
-        bw = max(6, min(55, system_width - 22))
-        cpu_detail = f"{psutil.cpu_count(logical=True)} logical cores"
-        ram_detail = f"{gib(self.mem.total - self.mem.available)} / {gib(self.mem.total)}"
-        disk_detail = f"{gib(self.disk.used)} / {gib(self.disk.total)} | {self.args.disk}"
-        disk_color = GOLD
-        if self.disk.percent >= self.disk_warn:
-            alert = f"DISK ALERT {self.disk_warn:g}%"
-            disk_detail = alert if compact else f"{alert} | {disk_detail}"
-            disk_color = RED
-        elif compact:
-            disk_detail = None
-        meters = [self.meter("CPU", self.cpu, None if compact else cpu_detail, CYAN, bw),
-                  self.temperature_trend("TEMP", self.cpu_temp, self.temp_history["CPU"], self.cpu_warn),
-                  self.meter("RAM", self.mem.percent, None if compact else ram_detail, BLUE, bw),
-                  self.meter("SSD", self.disk.percent, disk_detail, disk_color, bw)]
-        if show_gpu:
-            gpu_usage = self.gpu["usage"] if self.gpu else None
-            meters.append(self.meter("GPU", gpu_usage, None if compact else "NVIDIA utilization", PURPLE, bw))
-        for vendor in LOCAL_GPU_DRIVERS:
-            history = self.temp_history[vendor]
-            if any(value is not None for value in history):
-                meters.append(self.temperature_trend(f"GPU TEMP {vendor}", self.local_gpu_temps.get(vendor),
-                                                    history, self.gpu_warn))
-        layout["system"].update(card("01 / SYSTEM TELEMETRY", Group(*meters)))
-        if self.gpu:
-            g = self.gpu
-            def fmt(key, unit):
-                return f"{g[key]:.0f}{unit}" if g[key] is not None else "N/A"
-            thermal = self.temperature_trend("TEMP", g["temp"], self.temp_history["NVIDIA"], self.gpu_warn, stacked=True)
-            gpu_body = Group(text(g["name"], "bold #d6eeee"), text(f"VRAM {fmt('used', ' MiB')} / {fmt('total', ' MiB')}"),
-                             thermal, text(f"POWER {fmt('power', ' W')} | UTIL HISTORY"),
-                             Graph(self.gpu_history, PURPLE, top_size - 7, ceiling=100, ascii_mode=self.args.ascii))
-            layout["gpu"].update(card("02 / GPU ENGINE", gpu_body))
-        elif show_gpu:
-            thermal = self.temperature_trend("TEMP", None, self.temp_history["NVIDIA"], self.gpu_warn, stacked=True)
-            gpu_body = Group(text("NVIDIA unavailable", GOLD), thermal, text(self.gpu_error or "No data"))
-            layout["gpu"].update(card("02 / GPU ENGINE", gpu_body))
+        side_network = width >= 120
+        top_size = 10 if compact else max(16, min(21, (height - 7) * 2 // 5))
+        bottom_size = height - 7 - top_size
+        layout.split_column(Layout(self.header(), size=3), Layout(name="top", size=top_size),
+                            Layout(name="bottom", size=bottom_size), Layout(name="foot", size=4))
+        system_ratio, traffic_ratio = (1, 1) if side_network else (3, 2)
+        layout["top"].split_row(Layout(name="system", ratio=system_ratio), Layout(name="traffic", ratio=traffic_ratio))
+        layout["bottom"].split_row(Layout(name="containers", ratio=2), Layout(name="network", visible=side_network))
+        system_width = width * system_ratio // (system_ratio + traffic_ratio)
+        layout["system"].update(card("SYSTEM TELEMETRY", self.system_panel(system_width - 4, top_size - 2, compact)))
+        layout["traffic"].update(card("TRAEFIK REQUESTS", self.traefik_panel(width - system_width - 4, top_size - 2)))
         states = service_states(self.rows, self.args.services)
-        checks = [(f"HTTP {label}", *http_state(result)) for label, result in self.http_results.items()]
-        service_rows = checks + states
-        table = Table.grid(expand=True)
-        table.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
-        table.add_column(justify="right", no_wrap=True)
-        visible = bottom_size - 2
-        overflow = len(service_rows) > visible
-        for name, status, color in service_rows[:visible-1 if overflow else visible]:
-            table.add_row(text(("* " if self.args.ascii else "\u25cf ") + name, color), text(status, color))
-        if overflow:
-            table.add_row(text(f"+{len(service_rows) - visible + 1} more; resize"), text(""))
-        layout["services"].update(card("03 / SERVICE STATUS", table))
-        if self.network:
-            total_history = [a+b for a,b in zip(self.rx_history, self.tx_history)]
-            net_body = Group(text(f"{self.interface} | RX + TX | auto scale"),
-                             Graph(total_history, CYAN, max(1, bottom_size-5), ascii_mode=self.args.ascii),
-                             text(f"RX {rate(self.rx)}   TX {rate(self.tx)}", CYAN),
-                             text(f"Peak {rate(max(total_history, default=0))}"))
-        else:
-            net_body = text(f"Interface unavailable: {self.interface or 'auto'}", GOLD)
-        layout["network"].update(card("04 / NETWORK ACTIVITY", net_body))
+        checks = [(label, *http_state(result)) for label, result in self.http_results.items()]
+        containers = container_list(self.rows, self.metrics)
+        layout["containers"].update(card("CONTAINERS & SERVICES", self.container_panel(containers, states, checks, bottom_size - 2)))
+        if side_network:
+            layout["network"].update(card("NETWORK ACTIVITY", self.network_panel(bottom_size - 2)))
         if any(color in (GOLD, RED) for _, _, color in checks):
             status, color = "CHECK HTTP ENDPOINTS", GOLD
         elif self.docker_error:
@@ -613,10 +640,18 @@ class Dashboard:
         else:
             status, color = "CHECK WATCHED CONTAINERS", GOLD
         foot = Table.grid(expand=True)
-        foot.add_column(ratio=1); foot.add_column(ratio=2, justify="center"); foot.add_column(ratio=2, justify="right")
-        foot.add_row(text(datetime.now().strftime("%H:%M:%S"), "bold " + CYAN), text(status, color), text(self.os_name))
-        foot.add_row(text(socket.gethostname()), text("UPTIME " + uptime()), text("q or Ctrl+C to exit"))
-        layout["foot"].update(card("05 / SYSTEM CLOCK", foot))
+        foot.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+        foot.add_column(ratio=2, justify="center", no_wrap=True)
+        foot.add_column(ratio=1, justify="right", no_wrap=True)
+        stamp = text(datetime.now().strftime("%H:%M:%S"), "bold " + CYAN)
+        if side_network:
+            foot.add_row(stamp, text(status, color), text(self.os_name))
+            foot.add_row(text(socket.gethostname()), text("UPTIME " + uptime()), text("q or Ctrl+C to exit"))
+            layout["foot"].update(card("SYSTEM CLOCK", foot))
+        else:
+            stamp.append("  " + socket.gethostname(), style=MUTED)
+            foot.add_row(stamp, text(status, color), text("UPTIME " + uptime()))
+            layout["foot"].update(card("SYSTEM CLOCK & NETWORK", Group(foot, self.network_panel(1))))
         return layout
 
 
@@ -629,7 +664,6 @@ def parse_args(argv=None):
     p.add_argument("--interval", type=float, default=1.0, help="Local metrics interval, seconds")
     p.add_argument("--external-interval", type=float, default=5.0, help="GPU, Docker, HTTP and Traefik polling interval")
     p.add_argument("--traefik-log", type=Path, default=TRAEFIK_LOG, metavar="PATH", help="Path to the Traefik JSON access log")
-    p.add_argument("--view", choices=VIEWS, default="overview", help="Initial view, also used with --once")
     p.add_argument("--service", action="append", metavar="LABEL=ALIAS[,ALIAS]", help="Repeat to replace the default service list")
     p.add_argument("--http-check", action="append", metavar="LABEL=URL", help="Repeat to check HTTP(S) status and latency")
     p.add_argument("--disk-warn", type=float, default=DEFAULT_WARN, metavar="PERCENT", help="Disk usage alert threshold (default: %(default)s%%)")
