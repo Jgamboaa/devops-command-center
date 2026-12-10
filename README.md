@@ -68,6 +68,19 @@ Agrega `--http-check 'NOMBRE=URL'` por cada servicio HTTP que quieras comprobar.
 
 `SERVICE STATUS` muestra las comprobaciones HTTP antes de las filas de Docker. Cada `GET` mide los milisegundos hasta recibir las cabeceras de respuesta. Los codigos `2xx` se muestran en verde, `3xx` en amarillo y otros codigos o errores en rojo. Se muestra el codigo original de las redirecciones. La conexion HTTPS valida el certificado y las operaciones del socket tienen un limite de 3 s. Los chequeos se ejecutan en segundo plano con `--external-interval`.
 
+### Trafico de Traefik y contenedores
+
+En el monitor o por SSH, pulsa `1` para el resumen, `2` para Traefik y `3` para contenedores. Usa `j` y `k` para cambiar de pagina, y `q` o Ctrl+C para salir. El resumen muestra las peticiones y respuestas `5xx` registradas en los ultimos 60 segundos, junto a la cantidad de contenedores y sus problemas.
+
+La vista Traefik usa el registro JSON de **Requests** de Dokploy, en `/etc/dokploy/traefik/dynamic/access.log` por defecto. Si **Requests** esta desactivado, activalo desde Dokploy y recarga Traefik para aplicar la configuracion. El usuario del Command Center necesita acceso de lectura al archivo. La vista muestra hasta 200 peticiones recientes con hora local, dominio, metodo, ruta, codigo y duracion. Omite las cabeceras, las IP y los parametros de consulta. El resumen revisa hasta los ultimos 2 MiB del archivo y marca los conteos como minimos (`>=`) cuando ese limite corta la ventana de 60 segundos. [Dokploy 0.31.9](https://github.com/Dokploy/dokploy/blob/v0.31.9/apps/dokploy/server/api/routers/settings.ts#L1037-L1090)
+
+La vista de contenedores recorre el contexto Docker activo, con los `unhealthy` y otros fallos al principio. Usa las etiquetas de Compose o Swarm para agruparlos. Muestra el estado, CPU, RAM y totales acumulados RX/TX de cada contenedor. Los valores de uso aparecen cuando Docker los informa. [Metricas en Docker Docs](https://docs.docker.com/reference/cli/docker/container/stats/)
+
+```bash
+.venv/bin/python dashboard.py --view traefik --traefik-log /ruta/access.log
+.venv/bin/python dashboard.py --view containers --once
+```
+
 ## Diagnostico y pruebas
 
 ```bash

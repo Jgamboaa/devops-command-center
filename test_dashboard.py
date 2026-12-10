@@ -1,6 +1,8 @@
 import io
+import json
 import unittest
 from contextlib import redirect_stderr
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ from dashboard import (
     DEFAULT_SERVICES, Dashboard, HttpResult, docker_info, gpu_info, hardware_temperatures,
     http_check, http_state, nvidia_present, parse_args, service_states,
 )
+from monitoring import container_list, traefik_info
 
 
 def render_snapshot(app, width, height):
@@ -17,6 +20,14 @@ def render_snapshot(app, width, height):
     console = Console(file=stream, width=width, height=height, color_system=None)
     console.print(app.render(width, height))
     return stream.getvalue()
+
+
+def access_record(timestamp, status, path="/health", elapsed_ms=25):
+    return json.dumps({
+        "StartUTC": datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
+        "Duration": elapsed_ms * 1_000_000, "RequestHost": "app.example.test",
+        "RequestMethod": "GET", "RequestPath": path, "DownstreamStatus": status,
+    })
 
 
 class DashboardTests(unittest.TestCase):
@@ -190,6 +201,87 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('NVIDIA unavailable', rendered)
         self.assertIn('Driver not loaded', rendered)
         self.assertIn('TEMP N/A', rendered)
+
+    def test_traefik_summary_and_recent_requests(self):
+        now = 1_800_000_000
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / 'access.log'
+            self.assertEqual(traefik_info(log, now).issue, 'Access log not found')
+            log.write_text('\n'.join([
+                access_record(now - 90, 503),
+                access_record(now - 70, 200, '/slow', elapsed_ms=20_000),
+                access_record(now - 20, 404, '/missing'),
+                access_record(now - 10, 503, '/health\x1b[31m?token=secret'),
+                '{"incomplete":',
+            ]))
+            snapshot = traefik_info(log, now)
+            self.assertEqual((snapshot.requests, snapshot.errors), (3, 1))
+            self.assertEqual(snapshot.recent[0].path, '/health?[31m')
+            self.assertEqual(snapshot.recent[0].elapsed_ms, 25)
+
+            # Re-read the current path after rotation or truncation.
+            log.write_text(access_record(now - 3, 204) + '\n')
+            snapshot = traefik_info(log, now)
+            self.assertEqual((snapshot.requests, snapshot.errors), (1, 0))
+
+    def test_traefik_tail_reports_partial_window(self):
+        now = 1_800_000_000
+        latest = access_record(now - 2, 500) + '\n'
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / 'access.log'
+            log.write_text(access_record(now - 12, 200) + '\n' + latest)
+            with patch('monitoring.TRAEFIK_TAIL_BYTES', len(latest) + 12):
+                snapshot = traefik_info(log, now)
+        self.assertTrue(snapshot.partial)
+        self.assertEqual((snapshot.requests, snapshot.errors), (1, 1))
+
+    def test_container_list_groups_by_project_and_joins_stats_by_id(self):
+        rows = [
+            {'ID': '000000000001', 'Names': 'sg-web-1', 'State': 'running', 'Status': 'Up (healthy)',
+             'Labels': 'com.docker.compose.project=sg,com.docker.compose.service=web'},
+            {'ID': '000000000002', 'Names': 'sg-worker-1', 'State': 'running', 'HealthStatus': 'unhealthy',
+             'Labels': 'com.docker.compose.project=sg,com.docker.compose.service=worker'},
+            {'ID': '000000000003', 'Names': 'store_db.1.example', 'State': 'exited', 'Status': 'Exited (0)',
+             'HealthStatus': 'unhealthy', 'Labels': 'com.docker.stack.namespace=store'},
+        ]
+        stats = [
+            {'ID': '000000000002abc', 'CPUPerc': '8.00%', 'MemUsage': '40MiB / 2GiB', 'NetIO': '1MB / 2MB'},
+            {'ID': '000000000003', 'CPUPerc': '1.00%'},
+        ]
+        worker, web, db = container_list(rows, stats)
+        self.assertEqual((worker.project, worker.name, worker.status), ('sg', 'worker-1', 'UNHEALTHY'))
+        self.assertEqual((worker.cpu, worker.memory, worker.rx, worker.tx), ('8.00%', '40MiB', '1MB', '2MB'))
+        self.assertEqual(web.status, 'HEALTHY')
+        self.assertEqual((db.project, db.status, db.cpu), ('store', 'STOPPED', '-'))
+
+    def test_monitor_views_paginate_at_minimum_terminal_size(self):
+        app = Dashboard(parse_args(['--ascii']))
+        app.accept_docker(([{'ID': str(i), 'Names': f'container-{i:02d}', 'State': 'running'} for i in range(30)], None))
+        app.accept_stats(([], None))
+        now = 1_800_000_000
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / 'access.log'
+            log.write_text(access_record(now - 3, 503, '/status?token=private') + '\n')
+            app.accept_traffic(traefik_info(log, now))
+
+        overview = render_snapshot(app, 80, 24)
+        self.assertIn('1 req  1 5xx', overview)
+        self.assertIn('30 containers', overview)
+        app.handle_key(ord('2'))
+        traffic = render_snapshot(app, 80, 24)
+        self.assertIn('/status', traffic)
+        self.assertNotIn('private', traffic)
+        self.assertIn('503', traffic)
+        self.assertEqual(len(traffic.splitlines()), 24)
+
+        app.handle_key(ord('3'))
+        self.assertIn('1-14 / 30', render_snapshot(app, 80, 24))
+        app.handle_key(ord('j'))
+        self.assertIn('15-28 / 30', render_snapshot(app, 80, 24))
+        app.handle_key(ord('j'))
+        self.assertIn('container-29', render_snapshot(app, 80, 24))
+        app.handle_key(ord('k'))
+        self.assertIn('15-28 / 30', render_snapshot(app, 80, 24))
 
 
 if __name__ == '__main__':

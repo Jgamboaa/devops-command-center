@@ -3,19 +3,25 @@
 import argparse
 import csv
 import json
+import os
 import platform
 import re
 import socket
 import ssl
 import subprocess
+import sys
+import termios
 import time
+import tty
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from math import isfinite
 from pathlib import Path
+from select import select
 from typing import NamedTuple, Optional
 from urllib.parse import quote, urlsplit
 
@@ -28,6 +34,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from monitoring import TRAEFIK_LOG, container_list, container_status, traefik_info, visible_text
+
 BG = "#0c1922"
 BORDER = "#315660"
 CYAN = "#50ddd5"
@@ -39,13 +47,14 @@ PURPLE = "#b59af5"
 RED = "#ff7878"
 HISTORY_SIZE = 120
 DEFAULT_WARN = 85
+VIEWS = ("overview", "traefik", "containers")
 LOCAL_GPU_DRIVERS = {"AMD": ("amdgpu", "radeon"), "Intel": ("i915", "xe")}
 DEFAULT_SERVICES = ["Dokploy=dokploy", "PostgreSQL=postgres,postgresql", "Redis=redis", "Gitea=gitea", "MinIO=minio", "Qdrant=qdrant"]
 
 
-def cmd(*args):
+def cmd(*args, timeout=3):
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=3, check=False)
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
         return (p.stdout, None) if p.returncode == 0 else ("", p.stderr.strip() or f"exit {p.returncode}")
     except (OSError, subprocess.TimeoutExpired) as e:
         return "", str(e)
@@ -112,14 +121,25 @@ def hardware_temperatures():
     return cpu, gpus
 
 
-def docker_info():
-    out, err = cmd("docker", "ps", "-a", "--format", "{{json .}}")
+def docker_rows(*args, timeout=3):
+    out, err = cmd("docker", *args, "--format", "{{json .}}", timeout=timeout)
     if err:
         return None, err
     try:
-        return [json.loads(line) for line in out.splitlines() if line.strip()], None
+        rows = [json.loads(line) for line in out.splitlines() if line.strip()]
+        if all(isinstance(row, dict) for row in rows):
+            return rows, None
     except ValueError:
-        return None, "Unexpected Docker response"
+        pass
+    return None, "Unexpected Docker response"
+
+
+def docker_info():
+    return docker_rows("ps", "-a")
+
+
+def docker_stats():
+    return docker_rows("stats", "--no-stream", timeout=6)
 
 
 class HttpResult(NamedTuple):
@@ -174,12 +194,7 @@ def service_states(rows, services):
             continue
         patterns = [re.compile(r"(?<![a-z0-9])" + re.escape(a.lower()) + r"(?![a-z0-9])") for a in aliases]
         matches = [r for r in rows if any(p.search((r.get("Names", "") + " " + r.get("Image", "")).lower()) for p in patterns)]
-        # Running is not proof of application readiness; health is used when reported.
-        def ready(r):
-            state = r.get("State", "").lower()
-            status = r.get("Status", "").lower()
-            return state == "running" and "unhealthy" not in status and "health: starting" not in status
-        good = sum(ready(r) for r in matches)
+        good = sum(container_status(row)[1] == 2 for row in matches)
         total = len(matches)
         if not total:
             state, color = "NOT FOUND", MUTED
@@ -237,6 +252,24 @@ def panel(title, content, ascii_mode=False):
                  border_style=BORDER, style=f"on {BG}", padding=(0, 1))
 
 
+@contextmanager
+def keyboard_input():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        yield None
+        return
+    fd = sys.stdin.fileno()
+    try:
+        original = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+    except (OSError, termios.error):
+        yield None
+        return
+    try:
+        yield fd
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, original)
+
+
 class Graph:
     """Multi-line area chart; no fake history or decorative data."""
     def __init__(self, values, color, height, ceiling=None, ascii_mode=False, floor=0):
@@ -282,6 +315,11 @@ class Dashboard:
         self.gpu, self.gpu_error = None, None
         self.has_nvidia = False
         self.rows, self.docker_error = None, "Waiting for Docker"
+        self.metrics, self.metrics_error = None, None
+        self.traffic = None
+        self.traefik_log = getattr(args, "traefik_log", TRAEFIK_LOG)
+        self.view = getattr(args, "view", "overview")
+        self.page = 0
         self.http_results = dict.fromkeys(getattr(args, "http_checks", ()))
         self.cpu = None
         psutil.cpu_percent(None)
@@ -329,8 +367,25 @@ class Dashboard:
     def accept_docker(self, result):
         self.rows, self.docker_error = result
 
+    def accept_stats(self, result):
+        self.metrics, self.metrics_error = result
+
+    def accept_traffic(self, result):
+        self.traffic = result
+
     def accept_http(self, label, result):
         self.http_results[label] = result
+
+    def handle_key(self, key):
+        if key in (ord("1"), ord("2"), ord("3")):
+            view = VIEWS[key - ord("1")]
+            if view != self.view:
+                self.view, self.page = view, 0
+        elif self.view != "overview":
+            if key == ord("j"):
+                self.page += 1
+            elif key == ord("k"):
+                self.page = max(0, self.page - 1)
 
     def meter(self, label, value, detail, color, width):
         value_text = "  N/A" if value is None else f"{value:5.1f}%"
@@ -374,6 +429,97 @@ class Dashboard:
         trend.add_row(maximum if stacked else current, graph)
         return Group(current, trend) if stacked else trend
 
+    def traffic_summary(self):
+        if self.traffic is None or self.traffic.issue:
+            return text("TRAEFIK waiting for log" if self.traffic is None else "TRAEFIK log unavailable", GOLD)
+        prefix = ">=" if self.traffic.partial else ""
+        summary = text(f"TRAEFIK 60s  {prefix}{self.traffic.requests} req  ")
+        summary.append(f"{prefix}{self.traffic.errors} 5xx", style=RED if self.traffic.errors else MUTED)
+        return summary
+
+    def header(self, containers):
+        title = Text(f"{self.args.title} // DEVOPS COMMAND CENTER", style=f"bold {CYAN}")
+        title.append("  LIVE", style=GREEN)
+        navigation = Text()
+        for index, view in enumerate(VIEWS, start=1):
+            if index > 1:
+                navigation.append("  ")
+            navigation.append(f"{index} {view.capitalize()}", style=f"bold {CYAN}" if view == self.view else MUTED)
+        columns = Table.grid(expand=True)
+        columns.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+        columns.add_column(no_wrap=True, justify="right")
+        columns.add_row(title, navigation)
+        content = columns
+        if self.view == "overview":
+            summary = self.traffic_summary()
+            summary.append("  |  ")
+            if self.rows is None:
+                summary.append("DOCKER unavailable", style=GOLD)
+            else:
+                problems = sum(item.priority == 0 for item in containers)
+                summary.append(f"DOCKER  {len(containers)} containers  ")
+                summary.append(f"{problems} problems", style=RED if problems else MUTED)
+            summary.no_wrap = True
+            content = Group(columns, summary)
+        return Panel(content, box=box.ASCII if self.args.ascii else box.ROUNDED,
+                     border_style=BORDER, style=f"on {BG}", padding=(0, 1))
+
+    def page_rows(self, rows, limit):
+        self.page = min(self.page, max(0, (len(rows) - 1) // limit))
+        start = self.page * limit
+        end = min(start + limit, len(rows))
+        return rows[start:end], f"{start + 1}-{end} / {len(rows)}"
+
+    def container_view(self, containers, limit):
+        if self.rows is None:
+            return text(visible_text(self.docker_error or "Docker is unavailable"), GOLD)
+        if not containers:
+            return text("No containers in the active Docker context")
+
+        rows, position = self.page_rows(containers, limit)
+        problems = sum(item.priority == 0 for item in containers)
+        info = text(f"{position} containers  |  {problems} problems  |  RX/TX totals", RED if problems else MUTED)
+        if self.metrics is None:
+            info.append("  |  Stats unavailable" if self.metrics_error else "  |  Waiting for stats", style=GOLD)
+        table = Table(box=None, expand=True, pad_edge=False, padding=(0, 1), header_style=CYAN)
+        table.add_column("PROJECT", ratio=1, no_wrap=True, overflow="ellipsis")
+        table.add_column("CONTAINER", ratio=2, no_wrap=True, overflow="ellipsis")
+        table.add_column("STATUS", width=10, no_wrap=True)
+        for label, width in (("CPU", 7), ("RAM", 9), ("RX", 8), ("TX", 8)):
+            table.add_column(label, width=width, justify="right", no_wrap=True, overflow="ellipsis")
+        colors = (RED, GOLD, GREEN, MUTED)
+        for item in rows:
+            table.add_row(text(item.project), text(item.name, "#d6eeee"), text(item.status, colors[item.priority]),
+                          text(item.cpu), text(item.memory), text(item.rx), text(item.tx))
+        return Group(info, table)
+
+    def traefik_view(self, limit):
+        summary = self.traffic_summary()
+        if self.traffic is None:
+            return summary
+        if self.traffic.issue:
+            return Group(text(self.traffic.issue, GOLD), text(visible_text(self.traefik_log)),
+                         text("Check Requests in Dokploy or select a readable JSON log with --traefik-log."))
+        if not self.traffic.recent:
+            return Group(summary, text("No requests recorded yet"))
+        rows, position = self.page_rows(self.traffic.recent, limit)
+        summary.append(f"  |  {position} recent requests")
+        if self.traffic.partial:
+            summary.append("  |  Partial log", style=GOLD)
+        table = Table(box=None, expand=True, pad_edge=False, padding=(0, 1), header_style=CYAN)
+        table.add_column("TIME", width=8, no_wrap=True)
+        table.add_column("HOST", ratio=2, no_wrap=True, overflow="ellipsis")
+        table.add_column("METHOD", width=8, no_wrap=True)
+        table.add_column("PATH", ratio=3, no_wrap=True, overflow="ellipsis")
+        table.add_column("HTTP", width=4, justify="right", no_wrap=True)
+        table.add_column("MS", width=9, justify="right", no_wrap=True)
+        for request in rows:
+            color = RED if request.status >= 500 else GOLD if request.status >= 400 else GREEN if request.status >= 200 else MUTED
+            elapsed = f"{request.elapsed_ms:.1f}" if request.elapsed_ms is not None else "-"
+            table.add_row(text(datetime.fromtimestamp(request.started).strftime("%H:%M:%S")), text(request.host),
+                          text(request.method), text(request.path, "#d6eeee"), text(request.status or "-", color), text(elapsed))
+        return Group(summary, table)
+
     def render(self, width, height):
         layout = Layout()
         def card(title, content):
@@ -381,16 +527,23 @@ class Dashboard:
         if width < 80 or height < 24:
             layout.update(card("DEVOPS // TERMINAL SIZE", text("Use at least 80 columns x 24 rows. Recommended: 120 x 35 or larger. Ctrl+C to exit.")))
             return layout
+        containers = container_list(self.rows, self.metrics)
+        if self.view != "overview":
+            layout.split_column(Layout(self.header(containers), size=3), Layout(name="detail"),
+                                Layout(card("KEYBOARD", text("j Next page   k Previous page   q Quit")), size=3))
+            limit = height - 10
+            if self.view == "traefik":
+                layout["detail"].update(card("TRAEFIK REQUESTS", self.traefik_view(limit)))
+            else:
+                layout["detail"].update(card("DOCKER CONTAINERS", self.container_view(containers, limit)))
+            return layout
         compact = height < 32
         top_size = 10 if compact else max(13, (height - 7) * 45 // 100)
-        bottom_size = height - 7 - top_size
-        layout.split_column(Layout(name="head", size=3), Layout(name="top", size=top_size), Layout(name="bottom", size=bottom_size), Layout(name="foot", size=4))
+        bottom_size = height - 8 - top_size
+        layout.split_column(Layout(self.header(containers), size=4), Layout(name="top", size=top_size), Layout(name="bottom", size=bottom_size), Layout(name="foot", size=4))
         show_gpu = self.has_nvidia
         layout["top"].split_row(Layout(name="system", ratio=3), Layout(name="gpu", ratio=2, visible=show_gpu))
         layout["bottom"].split_row(Layout(name="services", ratio=2), Layout(name="network", ratio=3))
-        title = Text(f"{self.args.title} // DEVOPS COMMAND CENTER", style=f"bold {CYAN}")
-        title.append("   " + ("*" if self.args.ascii else "\u25cf") + " LIVE", style=GREEN)
-        layout["head"].update(Panel(title, box=box.ASCII if self.args.ascii else box.ROUNDED, border_style=BORDER, style=f"on {BG}", padding=(0,1)))
         system_width = width * 3 // 5 if show_gpu else width
         bw = max(6, min(55, system_width - 22))
         cpu_detail = f"{psutil.cpu_count(logical=True)} logical cores"
@@ -462,7 +615,7 @@ class Dashboard:
         foot = Table.grid(expand=True)
         foot.add_column(ratio=1); foot.add_column(ratio=2, justify="center"); foot.add_column(ratio=2, justify="right")
         foot.add_row(text(datetime.now().strftime("%H:%M:%S"), "bold " + CYAN), text(status, color), text(self.os_name))
-        foot.add_row(text(socket.gethostname()), text("UPTIME " + uptime()), text("Ctrl+C to exit"))
+        foot.add_row(text(socket.gethostname()), text("UPTIME " + uptime()), text("q or Ctrl+C to exit"))
         layout["foot"].update(card("05 / SYSTEM CLOCK", foot))
         return layout
 
@@ -474,7 +627,9 @@ def parse_args(argv=None):
     p.add_argument("--disk", default="/")
     p.add_argument("--gpu", type=int, default=0)
     p.add_argument("--interval", type=float, default=1.0, help="Local metrics interval, seconds")
-    p.add_argument("--external-interval", type=float, default=5.0, help="GPU, Docker and HTTP polling interval")
+    p.add_argument("--external-interval", type=float, default=5.0, help="GPU, Docker, HTTP and Traefik polling interval")
+    p.add_argument("--traefik-log", type=Path, default=TRAEFIK_LOG, metavar="PATH", help="Path to the Traefik JSON access log")
+    p.add_argument("--view", choices=VIEWS, default="overview", help="Initial view, also used with --once")
     p.add_argument("--service", action="append", metavar="LABEL=ALIAS[,ALIAS]", help="Repeat to replace the default service list")
     p.add_argument("--http-check", action="append", metavar="LABEL=URL", help="Repeat to check HTTP(S) status and latency")
     p.add_argument("--disk-warn", type=float, default=DEFAULT_WARN, metavar="PERCENT", help="Disk usage alert threshold (default: %(default)s%%)")
@@ -518,10 +673,15 @@ def main():
     args = parse_args()
     console = Console()
     app = Dashboard(args)
-    pollers = {app.accept_gpu: partial(gpu_info, args.gpu), app.accept_docker: docker_info}
+    pollers = {
+        app.accept_gpu: partial(gpu_info, args.gpu),
+        app.accept_docker: docker_info,
+        app.accept_stats: docker_stats,
+        app.accept_traffic: partial(traefik_info, args.traefik_log),
+    }
     for label, endpoint in args.http_checks.items():
         pollers[partial(app.accept_http, label)] = partial(http_check, endpoint)
-    with ThreadPoolExecutor(max_workers=2 + min(4, len(args.http_checks))) as pool:
+    with ThreadPoolExecutor(max_workers=min(len(pollers), 8)) as pool:
         jobs = {accept: pool.submit(sample) for accept, sample in pollers.items()}
         if args.once:
             time.sleep(max(0.25, args.interval))
@@ -531,11 +691,14 @@ def main():
             console.print(app.render(max(80, console.width), max(24, console.height)))
             return
         next_external = time.monotonic() + args.external_interval
+        next_local = time.monotonic()
         try:
-            with Live(console=console, screen=True, auto_refresh=False) as live:
+            with keyboard_input() as keyboard, Live(console=console, screen=True, auto_refresh=False) as live:
                 while True:
                     now = time.monotonic()
-                    app.sample_local()
+                    if now >= next_local:
+                        app.sample_local()
+                        next_local = now + args.interval
                     for accept, future in list(jobs.items()):
                         if future.done():
                             accept(future.result())
@@ -546,7 +709,19 @@ def main():
                                 jobs[accept] = pool.submit(sample)
                         next_external = now + args.external_interval
                     live.update(app.render(console.width, console.height), refresh=True)
-                    time.sleep(max(0, args.interval - (time.monotonic() - now)))
+                    wait = max(0, min(next_local, next_external) - time.monotonic())
+                    if jobs:
+                        wait = min(wait, 1)
+                    if keyboard is None:
+                        time.sleep(wait)
+                    elif select([keyboard], [], [], wait)[0]:
+                        keys = os.read(keyboard, 256)
+                        if b"q" in keys:
+                            break
+                        if not keys:
+                            keyboard = None
+                        for key in keys:
+                            app.handle_key(key)
         except KeyboardInterrupt:
             pass
 
